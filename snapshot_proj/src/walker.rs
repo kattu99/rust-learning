@@ -22,7 +22,7 @@ pub fn walk_directory(dir: &Path, sender: &mpsc::Sender<PathBuf>) {
             let path = unwrapped.path();
             if path.is_dir() {
                 // Passing &path -- we lend a reference, keeping ownership here
-                walk_directory(&path, sender)
+                walk_directory(&path, sender);
             } else {
                 // .send() MOVES `path` into the channel -- ownership transfers
                 // to whoever receives it. `path` is no longer usable after this.
