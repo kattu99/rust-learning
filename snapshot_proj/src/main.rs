@@ -4,6 +4,7 @@ mod git;
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 mod ruff;
+mod index;
 
 #[derive(Parser)]
 #[command(name="fast-test-select")]
@@ -56,9 +57,17 @@ fn main() {
 
             match ruff::load_graph(Path::new("test_repo/ruff-dependents-graph.json"), true) {
                 Ok(graph) => {
-                    println!(
-                        "\n loaded ruff graph with {} entries", graph.len()
-                    );
+                    println!("\nloaded ruff graph with {} entries", graph.len());
+            
+                    let mut idx = index::GraphIndex::new();
+                    idx.build_from_graph(&graph);
+            
+                    println!("interned {} files", idx.interner.len());
+                    println!("found {} modules", idx.module_names.len());
+                    println!("found {} modules with tests", idx.module_to_tests.len());
+            
+                    let total_tests: usize = idx.module_to_tests.values().map(|v| v.len()).sum();
+                    println!("total test file entries: {}", total_tests);
                 }
                 Err(e) => eprintln!("error loading graph: {e}"),
             }
