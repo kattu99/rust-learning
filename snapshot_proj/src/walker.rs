@@ -14,7 +14,7 @@ pub struct FileInfo {
 // OWNERSHIP: `dir` is a borrowed reference (&Path) -- we don't take ownership,
 // so the caller keeps it. Same for `sender` -- we borrow it (&) because
 // walk_directory doesn't need to own the sender, just use it.
-pub fn walk_directory(dir: &Path, sender: &mpsc::Sender<PathBuf>) {
+pub fn walk_directory(dir: &Path, sender: &mpsc::Sender<PathBuf>, filter: Option<&str>) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries {
             let unwrapped = entry.unwrap();
@@ -22,17 +22,32 @@ pub fn walk_directory(dir: &Path, sender: &mpsc::Sender<PathBuf>) {
             let path = unwrapped.path();
             if path.is_dir() {
                 // Passing &path -- we lend a reference, keeping ownership here
-                walk_directory(&path, sender);
+                walk_directory(&path, sender, filter);
             } else {
                 // .send() MOVES `path` into the channel -- ownership transfers
                 // to whoever receives it. `path` is no longer usable after this.
-                sender.send(path).unwrap();
+                let should_send = match filter {
+                    Some(name) => path.file_name().map_or(false, |f| f == name),
+                    None => true,
+                };
+                if should_send {
+                    sender.send(path).unwrap();
+                }
             }
         }
     } 
 }
 
-pub fn walk_parallel(dir: &Path, num_threads: usize) -> Vec<FileInfo> {
+fn analyze_file(path: &Path) -> io::Result<FileInfo> {
+    let metadata = fs::metadata(path)?;
+    Ok(FileInfo {
+        name: path.to_string_lossy().to_string(),
+        size: metadata.len(),
+    })
+}
+
+
+pub fn walk_parallel(dir: &Path, num_threads: usize, filter: Option<&str>) -> Vec<FileInfo> {
     // `sender` and `receiver` are two owned halves of the channel
     let (sender, receiver) = mpsc::channel::<PathBuf>();
 
@@ -79,7 +94,7 @@ pub fn walk_parallel(dir: &Path, num_threads: usize) -> Vec<FileInfo> {
         handles.push(handle);
     }
 
-    walk_directory(dir, &sender);
+    walk_directory(dir, &sender, filter);
     // Explicitly drop sender to close the channel. Without this, receivers
     // would wait forever since a sender still exists. Dropping transfers
     // ownership to... nothing. The value is destroyed.
@@ -96,16 +111,3 @@ pub fn walk_parallel(dir: &Path, num_threads: usize) -> Vec<FileInfo> {
     // the Vec<FileInfo>, giving us full ownership of the results.
     Arc::try_unwrap(results).unwrap().into_inner().unwrap()
 }
-
-
-pub fn analyze_file(path: &Path) -> io::Result<FileInfo> {
-    let metadata = fs::metadata(path)?;
-
-    Ok(FileInfo {
-        // .to_string_lossy() converts the &Path to a string representation,
-        // .to_string() gives us an owned String that FileInfo can own.
-        name: path.to_string_lossy().to_string(),
-        size: metadata.len(),
-    })
-}
-

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 pub fn changed_files(repo_root: &Path) -> Result<Vec<PathBuf>, String> {
     let output = Command::new("git")
-        .args(["diff", "--name-only", "master...HEAD"])
+        .args(["diff", "--name-only", "HEAD"])
         .current_dir(repo_root)
         .output()
         .map_err(|e| format!("failed to run git: {e}"))?;

@@ -1,4 +1,9 @@
 mod walker;
+mod config;
+mod git;
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+mod ruff;
 
 #[derive(Parser)]
 #[command(name="fast-test-select")]
@@ -41,6 +46,21 @@ fn main() {
                     }
                 }
                 Err(e) => eprintln!("error: {e}"),
+            }
+
+            let configs = config::load_all_configs(Path::new("test_repo"));
+            println!("\nloaded {} .rippling.toml configs:", configs.len());
+            for (dir, cfg) in &configs {
+                println!(" {} => {:?}", dir.display(), cfg);
+            }
+
+            match ruff::load_graph(Path::new("test_repo/ruff-dependents-graph.json"), true) {
+                Ok(graph) => {
+                    println!(
+                        "\n loaded ruff graph with {} entries", graph.len()
+                    );
+                }
+                Err(e) => eprintln!("error loading graph: {e}"),
             }
         }
         Command::Select { changed_files, explain } => {
