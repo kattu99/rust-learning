@@ -49,7 +49,7 @@ pub struct GraphIndex {
     pub module_names: HashMap<String, ModuleId>,
     pub file_to_module: HashMap<FileId, ModuleId>,
     pub module_to_tests: HashMap<ModuleId, Vec<FileId>>,
-
+    pub dependents: HashMap<FileId, Vec<FileId>>,
 }
 
 impl GraphIndex {
@@ -59,6 +59,7 @@ impl GraphIndex {
             module_names: HashMap::new(),
             file_to_module: HashMap::new(),
             module_to_tests: HashMap::new(),
+            dependents: HashMap::new()
         }
     }
 
@@ -86,12 +87,17 @@ impl GraphIndex {
 
 
     pub fn build_from_graph(&mut self, graph: &DependentsGraph) {
-
         for (path, dependents) in graph {
             let path_id = self.interner.intern(&path);
             if let Some(module_id) = self.get_or_create_module_id(&path) {
                 self.file_to_module.insert(path_id, module_id);
             }
+
+            let dep_ids: Vec<FileId> = dependents
+                .iter()
+                .map(|d| self.interner.intern(d))
+                .collect();
+            self.dependents.insert(path_id, dep_ids);
 
             for dependent in dependents {
                 let dependent_path_id = self.interner.intern(&dependent);

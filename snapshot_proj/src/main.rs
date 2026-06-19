@@ -1,5 +1,6 @@
 mod walker;
 mod config;
+mod select;
 mod git;
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -39,15 +40,19 @@ fn main() {
 
     match cli.command {
         Command::Changed { explain } => {
-            match git::changed_files(Path::new(".")) {
+            let changed_files = match git::changed_files(Path::new("../../rippling/rippling-main")) {
                 Ok(files) => {
                     println!("changed files ({}):", files.len());
                     for f in &files {
                         println!("  {}", f.display());
                     }
+                    files
                 }
-                Err(e) => eprintln!("error: {e}"),
-            }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return;
+                }
+            };
 
             let configs = config::load_all_configs(Path::new("test_repo"));
             println!("\nloaded {} .rippling.toml configs:", configs.len());
@@ -68,6 +73,21 @@ fn main() {
             
                     let total_tests: usize = idx.module_to_tests.values().map(|v| v.len()).sum();
                     println!("total test file entries: {}", total_tests);
+                
+                    let selected = select::select_tests(&changed_files, &idx);
+                    println!("\nselected {} test files:", selected.len());
+                    let mut test_paths: Vec<&str> = selected
+                        .iter()
+                        .map(|&id| idx.interner.get_path(id))
+                        .collect();
+                    test_paths.sort_unstable();
+                    for path in &test_paths {
+                        println!("  {path}");
+                    }
+                    if !test_paths.is_empty() {
+                        println!("\n./cde local test {}", test_paths.join(" "));
+                    }
+                    
                 }
                 Err(e) => eprintln!("error loading graph: {e}"),
             }
