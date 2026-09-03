@@ -1,0 +1,10 @@
+/target
+python_app/.venv
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# C build output
+beej/showip
+*.dSYM/
