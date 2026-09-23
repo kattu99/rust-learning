@@ -1,0 +1,497 @@
+
+// Implement scheduling.md 
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct TenantId(pub u8);
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct JobId(pub String);
+
+impl fmt::Display for TenantId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl fmt::Display for JobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub id: JobId,
+    pub tenant: TenantId,
+    pub arrival_tick: u64,
+    pub required_ticks: u64
+}
+
+#[derive(Clone, Debug)]
+pub struct JobResult {
+    pub first_run_tick: u64,
+    pub completion_tick: u64,
+    pub total_wait_ticks: u64,
+}
+
+trait Scheduler {
+    fn enqueue(&mut self, job: Job);
+    fn next_job(&mut self) -> Option<JobId>;
+    fn complete(&mut self);
+}
+
+struct FifoScheduler {
+    jobs: VecDeque<Job>,
+}
+
+impl FifoScheduler {
+    fn new() -> Self {
+        Self { jobs: VecDeque::new() }
+    }
+}
+
+impl Scheduler for FifoScheduler {
+    fn enqueue(&mut self, job: Job) {
+        self.jobs.push_back(job);
+    }
+
+    fn next_job(&mut self) -> Option<JobId> {
+        self.jobs.front().map(|job| job.id.clone())
+    }
+
+    fn complete(&mut self) {
+        self.jobs.pop_front();
+    }
+}
+
+struct RoundRobinScheduler {
+    jobs: VecDeque<Job>,
+    quantum: u64,
+    slice_used: u64,
+}
+
+impl RoundRobinScheduler {
+    fn new(quantum: u64) -> Self {
+        Self { jobs: VecDeque::new(), quantum, slice_used: 0 }
+    }
+}
+
+impl Scheduler for RoundRobinScheduler {
+    fn enqueue(&mut self, job: Job) {
+        self.jobs.push_back(job);
+    }
+
+    fn next_job(&mut self) -> Option<JobId> {
+        // placeholder: still FIFO. next chunk replaces this.
+        if self.jobs.is_empty() {
+            return None;
+        }
+
+        if self.slice_used >= self.quantum {
+            let job = self.jobs.pop_front().unwrap();
+            self.jobs.push_back(job);
+            self.slice_used = 0;
+        }
+
+        self.slice_used += 1;
+        self.jobs.front().map(|job| job.id.clone())
+    }
+
+    fn complete(&mut self) {
+        self.jobs.pop_front();
+        self.slice_used = 0;
+    }
+}
+
+struct WeightedRoundRobinScheduler {
+    queues: HashMap<TenantId, VecDeque<Job>>,
+    pattern: Vec<TenantId>,
+    index: usize,
+    running_tenant: Option<TenantId>,
+}
+
+impl WeightedRoundRobinScheduler {
+    fn new() -> Self {
+        let a = TenantId(0);
+        let b = TenantId(1);
+        let c = TenantId(2);
+        Self { queues: HashMap::new(), pattern: vec![a, b, c, c], index: 0, running_tenant: None }
+    }
+}
+
+impl Scheduler for WeightedRoundRobinScheduler {
+    fn enqueue(&mut self, job: Job) {
+        self.queues.entry(job.tenant).or_default().push_back(job);
+    }
+
+    fn next_job(&mut self) -> Option<JobId> {
+        let n = self.pattern.len();
+        for _ in 0..n {
+            let tenant = self.pattern[self.index];
+            self.index = (self.index + 1) % n;
+            if let Some(job) = self.queues.get(&tenant).and_then(|q| q.front()) {
+                self.running_tenant = Some(tenant);
+                return Some(job.id.clone());
+            }
+        }
+        self.running_tenant = None;
+        None
+    }
+
+    fn complete(&mut self) {
+        if let Some(tenant) = self.running_tenant.take() {
+            if let Some(queue) = self.queues.get_mut(&tenant) {
+                queue.pop_front();
+            }
+        }
+    }
+}
+
+struct JobProgress {
+    first_run_tick: Option<u64>,
+    total_wait_ticks: u64,
+}
+
+
+
+struct Simulation {
+    results: HashMap<JobId, JobResult>,
+    timeline: Vec<Option<JobId>>,
+}
+
+struct JobMetrics {
+    turnaround: u64,
+    response: u64,
+    wait: u64
+}
+
+struct Averages {
+    turnaround: f64,
+    response: f64,
+    wait: f64,
+}
+
+fn averages(metrics: &[JobMetrics]) -> Averages {
+    let n = metrics.len() as f64;
+
+    let turnaround_sum: u64 = metrics.iter().map(|m| m.turnaround).sum();
+    let response_sum: u64 = metrics.iter().map(|m| m.response).sum();
+    let wait_sum: u64 = metrics.iter().map(|m| m.wait).sum();
+
+    Averages {
+        turnaround: turnaround_sum as f64 / n,
+        response: response_sum as f64 / n,
+        wait: wait_sum as f64 / n,
+    }
+}
+
+fn tenant_cpu_ticks(
+    workload: &[Job],
+    timeline: &[Option<JobId>],
+) -> HashMap<TenantId, u64> {
+    let tenant_of: HashMap<JobId, TenantId> = workload
+        .iter()
+        .map(|job| (job.id.clone(), job.tenant))
+        .collect();
+    
+    let mut ticks: HashMap<TenantId, u64> = HashMap::new();
+    for running in timeline {
+        if let Some(job_id) = running {
+            let tenant = tenant_of.get(job_id).unwrap();
+            let ticks = ticks.entry(*tenant).or_insert(0);
+            *ticks += 1;
+        }
+    }
+    ticks
+}
+
+fn tenant_shares(
+    ticks: &HashMap<TenantId, u64>,
+) -> HashMap<TenantId, f64> {
+    let total: u64 = ticks.values().copied().sum();
+    ticks.iter().map(|(tenant, ticks)| (*tenant, *ticks as f64 / total as f64)).collect()
+}
+
+fn print_report(workload: &[Job], sim: &Simulation) {
+    let job_metrics = all_job_metrics(workload, &sim.results);
+    let averages = averages(&job_metrics);
+    let tenant_ticks = tenant_cpu_ticks(workload, &sim.timeline);
+    let tenant_shares = tenant_shares(&tenant_ticks);
+
+    println!("Job Metrics:");
+    println!("  Turnaround: {:.2} (avg {:.2})", averages.turnaround, averages.turnaround);
+    println!("  Response: {:.2} (avg {:.2})", averages.response, averages.response);
+    println!("  Wait: {:.2} (avg {:.2})", averages.wait, averages.wait);
+
+    println!("Tenant Shares:");
+    for (tenant, share) in tenant_shares.iter() {
+        println!("  {:?}: {:.2}", tenant, share);
+    }
+
+    println!("Timeline:");
+    for (tick, running) in sim.timeline.iter().enumerate() {
+        match running {
+            Some(id) => println!("  {:>2}: {}", tick, id.to_string()),
+            None => println!("  {:>2}: idle", tick),
+        }
+    }
+}
+
+fn job(id: &str, tenant: u8, arrival: u64, required: u64) -> Job {
+    Job {
+        id: JobId(id.to_string()),
+        tenant: TenantId(tenant),
+        arrival_tick: arrival,
+        required_ticks: required,
+    }
+}
+
+struct Lcg {
+    state: u64,
+}
+
+impl Lcg {
+    fn new(seed: u64) -> Self {
+        Self {state: seed}
+    }
+
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_mul(1103515245).wrapping_add(1);
+        self.state
+    }
+
+    fn below(&mut self, max: u64) -> u64 {
+        let n = self.next();
+        ((n as u128 * max as u128) >> 64) as u64
+    }
+}
+
+struct LotteryScheduler {
+    queues: HashMap<TenantId, VecDeque<Job>>,
+    tickets: HashMap<TenantId, u64>,
+    rng: Lcg,
+    running_tenant: Option<TenantId>,
+}
+
+impl LotteryScheduler {
+    fn new(seed: u64) -> Self {
+        let mut tickets = HashMap::new();
+        tickets.insert(TenantId(0), 1);
+        tickets.insert(TenantId(1), 1);
+        tickets.insert(TenantId(2), 2);
+        Self { queues: HashMap::new(), tickets, rng: Lcg::new(seed), running_tenant: None }
+    }
+    
+    fn tickets_for(&mut self, tenant: TenantId) -> u64 {
+        *self.tickets.get(&tenant).unwrap_or(&0)
+    }
+
+    fn ready_tenants(&self) -> Vec<TenantId> {
+        let mut tenants: Vec<TenantId> = self
+            .queues
+            .iter()
+            .filter(|(_, queue)| !queue.is_empty())
+            .map(|(tenant, _)| *tenant)
+            .collect();
+        tenants.sort_by_key(|tenant| tenant.0);
+        tenants
+    }
+}
+
+impl Scheduler for LotteryScheduler {
+    fn enqueue(&mut self, job: Job) {
+        self.queues.entry(job.tenant).or_default().push_back(job);
+    }
+    
+    fn next_job(&mut self) -> Option<JobId> {
+        let mut tenants = self.ready_tenants();
+        let total: u64 = tenants.iter().map(|t| self.tickets_for(*t)).sum();
+        if total == 0 {
+            self.running_tenant = None;
+            return None;
+        }
+
+        let mut draw = self.rng.below(total);
+        for tenant in tenants {
+            let t = self.tickets_for(tenant);
+            if draw < t {
+                let id = self.queues[&tenant].front().unwrap().id.clone();
+                self.running_tenant = Some(tenant);
+                return Some(id);
+            }
+            draw -= t;
+        }
+        self.running_tenant = None;
+        None
+    }
+
+    fn complete(&mut self) {
+        if let Some(tenant) = self.running_tenant.take() {
+            if let Some(queue) = self.queues.get_mut(&tenant) {
+                queue.pop_front();
+            }
+        }
+    }
+}
+
+
+fn job_metrics(job: &Job, result: &JobResult) -> JobMetrics {
+    JobMetrics {
+        turnaround: result.completion_tick - job.arrival_tick,
+        response: result.first_run_tick - job.arrival_tick,
+        wait: result.total_wait_ticks,
+    }
+}
+
+fn all_job_metrics(workload: &[Job], results: &HashMap<JobId, JobResult>) -> Vec<JobMetrics> {
+    workload
+        .iter()
+        .map(|job| job_metrics(job, &results[&job.id]))
+        .collect()
+}
+
+fn simulate(scheduler: &mut impl Scheduler, workload: &[Job]) -> Simulation{
+    let mut tick: u64 = 0;
+    let mut remaining: HashMap<JobId, u64> = HashMap::new();
+    let mut progress: HashMap<JobId, JobProgress> = HashMap::new();
+    let mut results: HashMap<JobId, JobResult> = HashMap::new();
+
+    let mut timeline: Vec<Option<JobId>> = Vec::new();
+
+    while results.len() < workload.len() {
+        for job in workload {
+            if job.arrival_tick == tick {
+                remaining.insert(job.id.clone(), job.required_ticks);
+                progress.insert(
+                    job.id.clone(),
+                    JobProgress {
+                        first_run_tick: None,
+                        total_wait_ticks: 0,
+                    },
+                );
+                scheduler.enqueue(job.clone());
+            }
+        }
+
+        let running = scheduler.next_job();
+        timeline.push(running.clone());
+
+        for (id, job_progress) in progress.iter_mut() {
+            if running.as_ref() != Some(id) {
+                job_progress.total_wait_ticks += 1;
+            }
+        }
+
+        if let Some(id) = running {
+            let job_progress = progress.get_mut(&id).unwrap();
+            if job_progress.first_run_tick.is_none() {
+                job_progress.first_run_tick = Some(tick)
+            }
+
+            let left = remaining.get_mut(&id).unwrap();
+            *left -= 1;
+
+            if *left == 0 {
+                remaining.remove(&id);
+                let job_progress = progress.remove(&id).unwrap();
+                results.insert(
+                    id,
+                    JobResult {
+                        first_run_tick: job_progress.first_run_tick.unwrap(),
+                        completion_tick: tick + 1,
+                        total_wait_ticks: job_progress.total_wait_ticks,
+                    },
+                );
+                scheduler.complete();
+            }
+        }
+
+        tick += 1
+    }
+
+    Simulation { results, timeline } 
+}
+
+fn run_named(name: &str, scheduler: &mut impl Scheduler, workload: &[Job]) {
+    println!("=== {name} ===");
+    let sim = simulate(scheduler, workload);
+    print_report(workload, &sim);
+    println!();
+}
+
+fn timeline_line(timeline: &[Option<JobId>]) -> String {
+    timeline
+        .iter()
+        .map(|slot| match slot {
+            Some(id) => id.0.as_str(),
+            None => "-",
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn run_compact(name: &str, scheduler: &mut impl Scheduler, workload: &[Job]) {
+    let sim = simulate(scheduler, workload);
+    let metrics = all_job_metrics(workload, &sim.results);
+    let avg = averages(&metrics);
+    let cpu = tenant_cpu_ticks(workload, &sim.timeline);
+    let shares = tenant_shares(&cpu);
+
+    println!("=== {name} ===");
+    println!(
+        "  avg turnaround={:.2}  response={:.2}  wait={:.2}",
+        avg.turnaround, avg.response, avg.wait
+    );
+    let mut tenants: Vec<_> = shares.into_iter().collect();
+    tenants.sort_by_key(|(t, _)| t.0);
+    for (tenant, share) in tenants {
+        let ticks = cpu.get(&tenant).copied().unwrap_or(0);
+        println!("  tenant {}: {ticks} ticks ({:.0}%)", tenant, share * 100.0);
+    }
+    println!("  timeline: {}", timeline_line(&sim.timeline));
+    println!();
+}
+
+pub fn run() {
+    let same = vec![
+        job("A", 0, 0, 8),
+        job("B", 1, 0, 8),
+        job("C", 2, 0, 16),
+    ];
+    let convoy = vec![
+        job("long", 0, 0, 10),
+        job("s1", 0, 0, 1),
+        job("s2", 0, 0, 1),
+        job("s3", 0, 0, 1),
+    ];
+    let c_idle = vec![
+        job("A", 0, 0, 16),
+        job("B", 1, 0, 16),
+    ];
+
+    println!("======== STEP 10: same workload, all four policies ========\n");
+    run_compact("FIFO", &mut FifoScheduler::new(), &same);
+    run_compact("RR q=2", &mut RoundRobinScheduler::new(2), &same);
+    run_compact("WRR 1:1:2", &mut WeightedRoundRobinScheduler::new(), &same);
+    run_compact("Lottery seed=42", &mut LotteryScheduler::new(42), &same);
+    run_compact("Lottery seed=42 replay", &mut LotteryScheduler::new(42), &same);
+
+    println!("======== STEP 12: RR quantum 1 vs 2 vs 10 (convoy) ========\n");
+    run_compact("RR q=1", &mut RoundRobinScheduler::new(1), &convoy);
+    run_compact("RR q=2", &mut RoundRobinScheduler::new(2), &convoy);
+    run_compact("RR q=10", &mut RoundRobinScheduler::new(10), &convoy);
+    run_compact("FIFO (no slice)", &mut FifoScheduler::new(), &convoy);
+
+    println!("======== extra: WRR when C has no work ========\n");
+    run_compact("WRR C idle", &mut WeightedRoundRobinScheduler::new(), &c_idle);
+
+    println!("======== STEP 13: questions (answer from the runs above) ========");
+    println!("1. Why does FIFO produce poor response time for short jobs behind a long job?");
+    println!("2. How does reducing the round-robin quantum affect responsiveness?");
+    println!("3. What overhead would an extremely small quantum cause in a real OS?");
+    println!("4. Does weighted round robin deliver the intended allocation when one tenant has no work?");
+    println!("5. Does lottery scheduling converge toward its ticket allocation?");
+    println!("6. Can any policy starve a job?");
+}

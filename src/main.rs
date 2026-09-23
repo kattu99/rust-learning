@@ -3,6 +3,7 @@ use std::time::Instant;
 
 
 fn main() {
+    /*
     let start_time = Instant::now();
     ostep_exercises::shared_counter::run_mutex_version();
     let end_time = Instant::now();
@@ -22,4 +23,7 @@ fn main() {
     ostep_exercises::bounded_queue::run_multiple_workers();
     let end_time = Instant::now();
     println!("Multiple workers took: {:?}", end_time.duration_since(start_time));
+    */
+
+    ostep_exercises::scheduling::run();
 }
