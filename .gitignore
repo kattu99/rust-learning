@@ -1,4 +1,5 @@
-/target
+**/target
+**/test_repo/
 python_app/.venv
 __pycache__/
 *.pyc
