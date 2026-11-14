@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 // Read gives TcpStream its `.read()` method. Trait methods can only be called
 // when the trait is imported.
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -112,6 +112,8 @@ fn main() -> io::Result<()> {
         // Where each read puts its bytes. Reused for every client.
         let mut buf = [0u8; 256];
 
+        let mut messages: Vec<(i32, Vec<u8>)> = Vec::new();
+
         // pfds[1..] skips entry 0 (the listener). zip pairs each remaining
         // pollfd with its client: (pfds[1], clients[0]), (pfds[2], clients[1]),
         // ... A client accepted just above is last in `clients` and has no
@@ -143,6 +145,7 @@ fn main() -> io::Result<()> {
                         n,
                         String::from_utf8_lossy(&buf[..n])
                     );
+                    messages.push((pfd.fd, buf[..n].to_vec()));
                 }
                 // The connection broke (for example a reset). Treat it like a
                 // close, or it would report the same error every round.
@@ -151,6 +154,19 @@ fn main() -> io::Result<()> {
                     closed.push(pfd.fd);
                 }
             } 
+        }
+
+        for (sender, data) in &messages {
+            for client in clients.iter_mut() {
+                let fd = client.as_raw_fd();
+                if fd == *sender || closed.contains(&fd) {
+                    continue;
+                }
+                if let Err(e) = client.write_all(data) {
+                    eprintln!("pollserver: write failed: {}", e);
+                    closed.push(fd);
+                }
+            }
         }
         
         // Keep only the clients whose fd isn't in `closed`. The ones removed
@@ -176,8 +192,11 @@ It's based on the POLLHUP or the POLLIN bit being set here
 It would break the iterator if we removed items from a vector while iterating over it.
 
 4. Experiment 2: what happened, and why? Which idea from Part 2 is this?
+The socket is in the list, the closed socket is ready so it never sleeps again?
 
 5. Experiment 3: nothing was lost, even though the buffer was too small. Why not, and how is that different from the UDP listener's 150-byte datagram?
+The TCP stream is a continuous flow of bytes, so it will keep sending data until the buffer is full and then it will wait for the next read. basically, the kernel has it in 
+its kernel buffer and there's something available to be read, so it will keep reading until the buffer is empty. UDP on the other hand just discards the bytes
 
 6. Which line actually closes a disconnected client's socket? There's no close() anywhere.
 The drop when you have closed go out of scope it calls drop on the Vec and everything under the hood
