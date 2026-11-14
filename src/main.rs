@@ -1,8 +1,7 @@
 mod ostep_exercises;
-use std::time::Instant;
-
 
 fn main() {
+
     /*
     let start_time = Instant::now();
     ostep_exercises::shared_counter::run_mutex_version();
@@ -25,5 +24,5 @@ fn main() {
     println!("Multiple workers took: {:?}", end_time.duration_since(start_time));
     */
 
-    ostep_exercises::scheduling::run();
+    ostep_exercises::event_log::run();
 }

@@ -81,3 +81,18 @@ You are not missing the core lesson: the process sees a large contiguous address
 - Sequential and shuffled results use the same pages.
 - Random order is seeded and reproducible.
 - Results and explanations are captured in this file after you run it.
+
+
+## My Takewaways & Results: 
+- mmap reserves address space; it does not allocate memory. +256 MiB virtual, +0 resident, 0 faults, 2.75 µs. The 4-microsecond timing is itself the proof — zeroing 256 MiB would take ~25 ms.
+- First touch is where RAM actually arrives. 16,384 minor faults for 16,384 pages, exactly one per page, +256 MiB resident, 24.9 ms — about 1.4 µs per fault for a kernel trap plus zeroing 16 KiB.
+- In macOS a read commits a private writable page. There's no shared zero page, so first_write added zero region faults; the 9 it reported were the order vector. On Linux this row would look different: RSS stays flat on the read and the commit happens on the write via copy-on-write.
+- The counters reconcile exactly. Those 9 faults correspond to 147,456 resident bytes, precisely 9 × 16 KiB. Fault counts and residency agree to the byte when you isolate a small allocation.
+- Zero major faults for the whole run, even after dirtying 256 MiB. Anonymous memory has no backing store to read from, and nothing was ever evicted. A nonzero count here would have meant swap or compressor pressure.
+- Page size is 16 KiB, not 4 KiB. 256 MiB is 16,384 pages, so every fault count here is a quarter of what the Linux-based textbooks report for the same region size.
+- The second scan is ~8× faster with zero faults (519 µs vs 4.18 ms). That entire gap is kernel fault handling and page zeroing, not the cost of the stores.
+- Once pages are resident, the cost is address translation, not data access. Touching one byte per page means only ~1 MiB of cache lines plus 128 KiB of page-table entries, which fits in L2. The residual ~26 ns per access is TLB miss and page-table walk.
+- Random order cost neither faults nor time (322 µs vs 519 µs sequential). A 16 KiB stride already defeats the prefetcher in both orders, and the region's entire page table fits in L2, so there was no locality left to lose. Demonstrating the locality penalty needs a working set that exceeds the caches — this one-byte-per-page probe is too small.
+- Only deltas are meaningful. Absolute virtual size reads ~415 GiB because it includes the dyld shared cache reservation, and baseline minor faults varied 3,485–3,671 across runs since they're a lifetime tally of dyld and allocator work before main.
+- Teardown is asymmetric with setup but batched: 2.75 µs to map, 24.9 ms to fault in, 2.6 ms to munmap. Same 16,384 pages each way; unmapping is ~10× cheaper per page because one syscall processes the whole range instead of 16,384 separate traps.
+- Measurement hygiene that mattered: release build plus black_box, or LLVM deletes the read loop entirely; index by i * page_size, since map[i] would stay inside page 0 and fault once; and no Vec<u8> for the region, because the allocator would touch the pages before the phases began.

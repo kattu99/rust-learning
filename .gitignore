@@ -9,3 +9,7 @@ __pycache__/
 # C build output
 beej/showip
 *.dSYM/
+
+# Local editor / machine-specific config
+.vscode/
+.cargo/config.toml
