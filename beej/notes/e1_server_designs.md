@@ -120,3 +120,39 @@ client that isn't reading.
 
 Real world: Redis and nginx use event loops; PostgreSQL uses a process per
 connection; most new Rust servers use tokio.
+
+## Takeaways: the things I got wrong (read these first when reviewing)
+
+1. **Blocked threads are asleep, not running.** With 3 idle clients, a
+   thread-per-client server has 4 threads, and all of them are asleep (main in
+   `accept()`, each client thread in its own `read()`), using 0% CPU. The kernel
+   wakes only the thread whose socket gets data. The poll server has 1 thread,
+   asleep in `poll()`, and it handles **all** clients, not one.
+
+2. **Threads already share memory; what they need is safe access.** To share the
+   client list between threads: `Arc<Mutex<Vec<TcpStream>>>` (`Arc` so every
+   thread can hold it, `Mutex` so one thread changes it at a time), or channels.
+   Not a file. The compiler refuses to share a plain `Vec` mutably across threads.
+   The poll server needs no lock because only one thread touches the `Vec`.
+
+3. **The close happens where the owner lets go, and there is a line for it.**
+   - Poll server: `clients.retain(...)` removes the stream from the `Vec`, and
+     that drop closes it. The `Vec` itself never goes out of scope.
+   - Thread server: the stream was `move`d into the closure, so it closes when
+     the closure finishes.
+
+4. **Where progress is stored is the whole difference.** A thread can block
+   mid-message because its stack remembers how far it got. The event loop must
+   go back to `poll()` mid-message, so it stores that progress by hand
+   (`pending` for incoming, an outgoing buffer for outgoing).
+
+5. **`write` alone does not let the event loop move on.** On a blocking socket,
+   `write` still waits when there's no room at all. Non-blocking mode is what
+   makes it return at once (partial count or `WouldBlock`). `write` tells me how
+   much was sent; non-blocking stops it waiting. I need both, plus a buffer.
+
+6. **The risky direction is the server sending to a slow client**, not a client
+   sending to the server. A read on a ready socket never blocks.
+
+7. **Async = an event loop with compiler-written bookkeeping**, not a third,
+   separate mechanism. `.await` = "not ready? park me, run someone else".
