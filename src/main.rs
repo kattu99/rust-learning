@@ -24,5 +24,5 @@ fn main() {
     println!("Multiple workers took: {:?}", end_time.duration_since(start_time));
     */
 
-    ostep_exercises::event_log::run();
+    ostep_exercises::scheduling::run();
 }

@@ -1,6 +1,6 @@
 
 // Implement scheduling.md 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -40,6 +40,7 @@ trait Scheduler {
     fn enqueue(&mut self, job: Job);
     fn next_job(&mut self) -> Option<JobId>;
     fn complete(&mut self);
+    fn accepts(&self, _tenant: TenantId) -> bool { true }
 }
 
 struct FifoScheduler {
@@ -140,6 +141,10 @@ impl Scheduler for WeightedRoundRobinScheduler {
         None
     }
 
+    fn accepts(&self, tenant: TenantId) -> bool {
+        self.pattern.contains(&tenant)
+    }
+
     fn complete(&mut self) {
         if let Some(tenant) = self.running_tenant.take() {
             if let Some(queue) = self.queues.get_mut(&tenant) {
@@ -205,6 +210,22 @@ fn tenant_cpu_ticks(
         }
     }
     ticks
+}
+
+fn backlog_window(workload: &[Job], results: &HashMap<JobId, JobResult>) -> (usize, usize) {
+    let mut first_arrival: HashMap<TenantId, u64> = HashMap::new();
+
+    let mut last_completion: HashMap<TenantId, u64> = HashMap::new();
+
+    for job in workload {
+        let arrival = first_arrival.entry(job.tenant).or_insert(job.arrival_tick);
+        *arrival = (*arrival).min(job.arrival_tick);
+        let done = last_completion.entry(job.tenant).or_insert(0);
+        *done = (*done).max(results[&job.id].completion_tick);
+    }
+    let start = first_arrival.values().copied().max().unwrap_or(0);
+    let end = last_completion.values().copied().min().unwrap_or(0);
+    (start as usize, end as usize)
 }
 
 fn tenant_shares(
@@ -304,9 +325,13 @@ impl Scheduler for LotteryScheduler {
     fn enqueue(&mut self, job: Job) {
         self.queues.entry(job.tenant).or_default().push_back(job);
     }
+
+    fn accepts(&self, tenant: TenantId) -> bool {
+        self.tickets.get(&tenant).copied().unwrap_or(0) > 0
+    }
     
     fn next_job(&mut self) -> Option<JobId> {
-        let mut tenants = self.ready_tenants();
+        let tenants = self.ready_tenants();
         let total: u64 = tenants.iter().map(|t| self.tickets_for(*t)).sum();
         if total == 0 {
             self.running_tenant = None;
@@ -352,7 +377,24 @@ fn all_job_metrics(workload: &[Job], results: &HashMap<JobId, JobResult>) -> Vec
         .collect()
 }
 
-fn simulate(scheduler: &mut impl Scheduler, workload: &[Job]) -> Simulation{
+fn validate(scheduler: &impl Scheduler, workload: &[Job]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for job in workload {
+        if job.required_ticks == 0 {
+            return Err(format!("job {} has zero required ticks", job.id));
+        }
+        if !scheduler.accepts(job.tenant) {
+            return Err(format!("job {}: tenant {} is never scheduled", job.id, job.tenant));
+        }
+        if !seen.insert(job.id.clone()) {
+            return Err(format!("duplicate id {}", job.id));
+        }
+    }
+    Ok(())
+}
+
+fn simulate(scheduler: &mut impl Scheduler, workload: &[Job]) -> Result<Simulation, String> {
+    validate(&*scheduler, workload)?;
     let mut tick: u64 = 0;
     let mut remaining: HashMap<JobId, u64> = HashMap::new();
     let mut progress: HashMap<JobId, JobProgress> = HashMap::new();
@@ -411,12 +453,18 @@ fn simulate(scheduler: &mut impl Scheduler, workload: &[Job]) -> Simulation{
         tick += 1
     }
 
-    Simulation { results, timeline } 
+    Ok(Simulation { results, timeline })
 }
 
 fn run_named(name: &str, scheduler: &mut impl Scheduler, workload: &[Job]) {
     println!("=== {name} ===");
-    let sim = simulate(scheduler, workload);
+    let sim = match simulate(scheduler, workload) {
+        Ok(sim) => sim,
+        Err(e) => {
+            println!("  rejected: {e}\n");
+            return;
+        }
+    };
     print_report(workload, &sim);
     println!();
 }
@@ -433,7 +481,13 @@ fn timeline_line(timeline: &[Option<JobId>]) -> String {
 }
 
 fn run_compact(name: &str, scheduler: &mut impl Scheduler, workload: &[Job]) {
-    let sim = simulate(scheduler, workload);
+    let sim = match simulate(scheduler, workload) {
+        Ok(sim) => sim,
+        Err(e) => {
+            println!("=== {name} ===\n  rejected: {e}\n");
+            return;
+        }
+    };
     let metrics = all_job_metrics(workload, &sim.results);
     let avg = averages(&metrics);
     let cpu = tenant_cpu_ticks(workload, &sim.timeline);
@@ -446,9 +500,23 @@ fn run_compact(name: &str, scheduler: &mut impl Scheduler, workload: &[Job]) {
     );
     let mut tenants: Vec<_> = shares.into_iter().collect();
     tenants.sort_by_key(|(t, _)| t.0);
+    let (start, end) = backlog_window(workload, &sim.results);
+    let window_cpu = if start < end {
+        Some(tenant_cpu_ticks(workload, &sim.timeline[start..end]))
+    } else {
+        None
+    };
     for (tenant, share) in tenants {
         let ticks = cpu.get(&tenant).copied().unwrap_or(0);
-        println!("  tenant {}: {ticks} ticks ({:.0}%)", tenant, share * 100.0);
+        print!("  tenant {}: {ticks} ticks ({:.0}%)", tenant, share * 100.0);
+        match &window_cpu {
+            Some(w) => {
+                let wt = w.get(&tenant).copied().unwrap_or(0);
+                let pct = wt as f64 / (end - start) as f64 * 100.0;
+                println!("  | window {start}..{end}: {wt} ticks ({pct:.0}%)");
+            }
+            None => println!("  | no backlogged window"),
+        }
     }
     println!("  timeline: {}", timeline_line(&sim.timeline));
     println!();
@@ -494,4 +562,14 @@ pub fn run() {
     println!("4. Does weighted round robin deliver the intended allocation when one tenant has no work?");
     println!("5. Does lottery scheduling converge toward its ticket allocation?");
     println!("6. Can any policy starve a job?");
+
+    println!("======== bad inputs ========\n");
+    let unknown_tenant = vec![job("A", 0, 0, 2), job("X", 3, 0, 2)];
+    let zero_tick = vec![job("Z", 0, 0, 0)];
+    let dup = vec![job("A", 0, 0, 1), job("A", 1, 0, 1)];
+    run_compact("FIFO unknown tenant (should run)", &mut FifoScheduler::new(), &unknown_tenant);
+    run_compact("WRR unknown tenant", &mut WeightedRoundRobinScheduler::new(), &unknown_tenant);
+    run_compact("Lottery unknown tenant", &mut LotteryScheduler::new(42), &unknown_tenant);
+    run_compact("FIFO zero-tick", &mut FifoScheduler::new(), &zero_tick);
+    run_compact("FIFO duplicate id", &mut FifoScheduler::new(), &dup);
 }
