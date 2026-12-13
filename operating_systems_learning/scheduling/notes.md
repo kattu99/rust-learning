@@ -1,6 +1,6 @@
 # Lab 1: Multi-tenant Job Scheduler Simulator
 
-Deterministic single-threaded CPU scheduler simulator (`src/ostep_exercises/scheduling.rs`) implementing FIFO, Round Robin (`q=2`), Weighted Round Robin (`A, B, C, C` for `1:1:2`), and seeded Lottery scheduling (`1:1:2`).
+Deterministic single-threaded CPU scheduler simulator (`src/ostep_exercises/scheduling/mod.rs`) implementing FIFO, Round Robin (`q=2`), Weighted Round Robin (`A, B, C, C` for `1:1:2`), and seeded Lottery scheduling (`1:1:2`).
 
 ## Measurements
 
