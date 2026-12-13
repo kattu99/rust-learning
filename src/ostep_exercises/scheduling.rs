@@ -235,31 +235,6 @@ fn tenant_shares(
     ticks.iter().map(|(tenant, ticks)| (*tenant, *ticks as f64 / total as f64)).collect()
 }
 
-fn print_report(workload: &[Job], sim: &Simulation) {
-    let job_metrics = all_job_metrics(workload, &sim.results);
-    let averages = averages(&job_metrics);
-    let tenant_ticks = tenant_cpu_ticks(workload, &sim.timeline);
-    let tenant_shares = tenant_shares(&tenant_ticks);
-
-    println!("Job Metrics:");
-    println!("  Turnaround: {:.2} (avg {:.2})", averages.turnaround, averages.turnaround);
-    println!("  Response: {:.2} (avg {:.2})", averages.response, averages.response);
-    println!("  Wait: {:.2} (avg {:.2})", averages.wait, averages.wait);
-
-    println!("Tenant Shares:");
-    for (tenant, share) in tenant_shares.iter() {
-        println!("  {:?}: {:.2}", tenant, share);
-    }
-
-    println!("Timeline:");
-    for (tick, running) in sim.timeline.iter().enumerate() {
-        match running {
-            Some(id) => println!("  {:>2}: {}", tick, id.to_string()),
-            None => println!("  {:>2}: idle", tick),
-        }
-    }
-}
-
 fn job(id: &str, tenant: u8, arrival: u64, required: u64) -> Job {
     Job {
         id: JobId(id.to_string()),
@@ -456,19 +431,6 @@ fn simulate(scheduler: &mut impl Scheduler, workload: &[Job]) -> Result<Simulati
     Ok(Simulation { results, timeline })
 }
 
-fn run_named(name: &str, scheduler: &mut impl Scheduler, workload: &[Job]) {
-    println!("=== {name} ===");
-    let sim = match simulate(scheduler, workload) {
-        Ok(sim) => sim,
-        Err(e) => {
-            println!("  rejected: {e}\n");
-            return;
-        }
-    };
-    print_report(workload, &sim);
-    println!();
-}
-
 fn timeline_line(timeline: &[Option<JobId>]) -> String {
     timeline
         .iter()
@@ -572,4 +534,131 @@ pub fn run() {
     run_compact("Lottery unknown tenant", &mut LotteryScheduler::new(42), &unknown_tenant);
     run_compact("FIFO zero-tick", &mut FifoScheduler::new(), &zero_tick);
     run_compact("FIFO duplicate id", &mut FifoScheduler::new(), &dup);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timeline(scheduler: &mut impl Scheduler, workload: &[Job]) -> String {
+        let sim = simulate(scheduler, workload).unwrap();
+        timeline_line(&sim.timeline)
+    }
+
+    fn window_shares(scheduler: &mut impl Scheduler, workload: &[Job]) -> HashMap<TenantId, f64> {
+        let sim = simulate(scheduler, workload).unwrap();
+        let (start, end) = backlog_window(workload, &sim.results);
+        tenant_shares(&tenant_cpu_ticks(workload, &sim.timeline[start..end]))
+    }
+
+    #[test]
+    fn idle_until_first_arrival() {
+        let workload = vec![job("A", 0, 2, 2)];
+        assert_eq!(timeline(&mut FifoScheduler::new(), &workload), "- - A A");
+    }
+
+    #[test]
+    fn idle_gap_between_jobs() {
+        let workload = vec![job("A", 0, 0, 1), job("B", 0, 3, 1)];
+        assert_eq!(timeline(&mut FifoScheduler::new(), &workload), "A - - B");        
+    }
+
+    #[test]
+    fn simulataneous_arrivals_run_in_workload_order() {
+        let workload = vec![
+            job("A", 0, 0, 2),
+            job("B", 0, 0, 2),
+            job("C", 0, 0, 2)
+        ];
+        assert_eq!(
+            timeline(&mut RoundRobinScheduler::new(2), &workload),
+            "A A B B C C"
+        );
+    }
+
+    #[test]
+    fn round_robin_preempts_after_two_ticks() {
+        let workload = vec![
+            job("A", 0, 0, 4),
+            job("B", 0, 0, 4)
+        ];
+        assert_eq!(timeline(&mut RoundRobinScheduler::new(2), &workload), "A A B B A A B B");
+    }
+
+    #[test]
+    fn completion_mid_quantum_gives_next_job_a_fresh_slice() {
+        let workload = vec![
+            job("A", 0, 0, 1),
+            job("B", 0, 0, 3),
+            job("C", 0, 0, 2),
+        ];
+        assert_eq!(
+            timeline(&mut RoundRobinScheduler::new(2), &workload),
+            "A B B C C B"
+        );
+    }
+
+    #[test]
+    fn mid_slice_and_boundary_arrivals() {
+        let workload = vec![
+            job("A", 0, 0, 3),
+            job("B", 0, 1, 2),
+            job("C", 0, 2, 1),
+        ];
+        assert_eq!(
+            timeline(&mut RoundRobinScheduler::new(2), &workload),
+            "A A B B C A"
+        );
+    }
+
+    #[test]
+    fn preemption_separates_response_from_wait() {
+        let workload = vec![
+            job("A", 0, 0, 3),
+            job("B", 0, 1, 2),
+            job("C", 0, 2, 1),
+        ];
+        let sim = simulate(&mut RoundRobinScheduler::new(2), &workload).unwrap();
+        let m = all_job_metrics(&workload, &sim.results);
+
+        assert_eq!((m[0].turnaround, m[0].response, m[0].wait), (6, 0, 3));
+        assert_eq!((m[1].turnaround, m[1].response, m[1].wait), (3, 1, 1));
+        assert_eq!((m[2].turnaround, m[2].response, m[2].wait), (3, 2, 2));
+    }
+
+    #[test]
+    fn wrr_contains_noisy_neighbor_while_rr_does_not() {
+        let workload = vec![
+            job("a1", 0, 0, 4),
+            job("a2", 0, 0, 4),
+            job("a3", 0, 0, 4),
+            job("a4", 0, 0, 4),
+            job("b1", 1, 0, 8),
+            job("c1", 2, 0, 16),
+        ];
+ 
+        let rr = window_shares(&mut RoundRobinScheduler::new(2), &workload);
+        assert!(rr[&TenantId(0)] > 0.70);
+ 
+        let wrr = window_shares(&mut WeightedRoundRobinScheduler::new(), &workload);
+        assert!((wrr[&TenantId(0)] - 0.25).abs() < 0.05);
+        assert!((wrr[&TenantId(1)] - 0.25).abs() < 0.05);
+        assert!((wrr[&TenantId(2)] - 0.50).abs() < 0.05);
+    } 
+
+    #[test]
+    fn lottery_is_repeatable_and_converges_over_long_runs() {
+        let short = vec![job("A", 0, 0, 8), job("B", 1, 0, 8), job("C", 2, 0, 16)];
+        assert_eq!(
+            timeline(&mut LotteryScheduler::new(42), &short),
+            timeline(&mut LotteryScheduler::new(42), &short)
+        );
+ 
+        let long = vec![job("A", 0, 0, 1000), job("B", 1, 0, 1000), job("C", 2, 0, 2000)];
+        let shares = window_shares(&mut LotteryScheduler::new(42), &long);
+        assert!((shares[&TenantId(0)] - 0.25).abs() < 0.03);
+        assert!((shares[&TenantId(1)] - 0.25).abs() < 0.03);
+        assert!((shares[&TenantId(2)] - 0.50).abs() < 0.03);
+    }
 }

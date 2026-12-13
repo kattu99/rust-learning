@@ -39,6 +39,7 @@ struct Job {
     arrival_tick: u64,
     required_ticks: u64,
 }
+```
 
 The simulator should produce something like:
 
