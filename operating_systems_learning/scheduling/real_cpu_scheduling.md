@@ -312,8 +312,22 @@ For a single-threaded worker, CPU time = user + system. CPU percentage is approx
 
 ### Takeaways — things I got wrong
 
-- My prediction:
-- What I observed:
-- The mechanism that explains the difference:
+- **My prediction:** Guessed `cpu` would be faster than `sleep` (and faster than `mixed`), initially thought `Sleep` had "no CPU" available, thought system calls trap to the host kernel and always switch to another worker, and thought `%CPU` alone distinguishes CPU contention from I/O wait.
+- **What I observed:** `cpu` (`3.40 s` wall / `3.40 s` CPU, `99%`), `sleep` (`5.00 s` wall / `0.00 s` CPU, `0%`, `voluntary = 2`), `mixed` (`4.74 s` wall / `3.72 s` CPU, `78%`, `voluntary = 6`), and `Shared CPU A/B` (`6.76 s` wall / `3.38 s` CPU, `50%`, `involuntary = 1780`, `schedstat` queue wait = `1.513 s` / `50.00% %wait`).
+- **The mechanism that explains the difference:**
+  - Wall time includes time off the CPU (sleeping or waiting in a run queue), whereas CPU time only counts execution on a core. During `sleep`, the CPU was free—the worker voluntarily yielded (`S`) to wait on a timer.
+  - A system call traps into the **guest** Linux kernel and only changes privilege mode (`user → kernel → user`), returning to the same worker unless it blocks; context switches change which task owns the CPU (and can happen with 0 syscalls via timer interrupts).
+  - Low `%CPU` + high wall time looks identical for CPU contention and sleeping/I/O—**run-queue wait** (`/proc/<pid>/schedstat` field 2, `pidstat %wait`), process state (`R` vs `S`/`D`), and involuntary vs. voluntary switches are what actually distinguish them.
 
-**Finish line:** Use one measured example each of execution, runnable waiting, and sleep. Explain why two equally slow workers can need different fixes.
+**Finish line:** Measured execution (`CPU alone`: `3.40 s` wall = `3.40 s` CPU, `99%`, `0.010 s` queue wait), runnable waiting (`Shared CPU A`: `6.76 s` wall vs. `3.38 s` CPU, `50% %wait`, `1.513 s` queue wait, `1780` involuntary switches), and sleep (`Sleep`: `5.00 s` wall vs. `0.00 s` CPU, `State: S`, `0.00016 s` queue wait, `2` voluntary switches). Two equally slow workers need different fixes because adding CPUs fixes run-queue contention (halving wall time from `6.76 s` → `3.56 s` in Separate CPUs), whereas adding CPUs does nothing for a worker blocked sleeping or waiting on I/O.
+
+---
+
+### Completion note (for supervisory agent)
+
+- **Status:** Completed Sections 2, 3, 4 (A–D), and 5 (results table, all 8 comprehension questions, and takeaways) on 2026-12-19.
+- **Linux guest set up:** Lima `2.3.1` (`vz` / Apple Virtualization.framework, `aarch64`, 2 vCPUs, 4 GiB RAM, 20 GiB disk) running Ubuntu 26.04.1 LTS (`Linux 7.0.0-44-generic`, 4 KiB pages), `~/rust-learning` mounted `rw` via `virtiofs`, Rust `1.100.1` installed with `CARGO_TARGET_DIR="$HOME/cargo-target"`, plus `gcc`, `strace`, `ss`, `tcpdump`, `time`, and `sysstat`. VM stopped cleanly after the lab.
+- **Code written:** `src/bin/cpu_lab.rs` (`cpu`, `sleep`, and `mixed` modes; learner wrote `run_chunk`, `sleep_work`, `cpu_work`, `mixed_work`; agent assisted with `main()` CLI parsing and compile fixes). Verified identical checksums across `cpu` and `mixed` with non-divisible `N` (`1000003`) and calibrated `N = 1800000000`.
+- **Hands-on measurements completed:** `/usr/bin/time -v` baselines (`alone`, `sleep`, `mixed`), same-CPU contention (`shared-a/b`), separate-CPU parallelism (`separate-a/b`), and live `pidstat -u -w` + `/proc/<pid>/status` + `/proc/<pid>/schedstat` observations (contended, alone, sleeping).
+- **Comprehension check observations:** Good intuitive grasp of hypervisor vs. guest kernel scheduling (Q6), pinning effects (Q3), and run-queue wait vs. exec (Q2). Initial slips (corrected during review): conflating wall vs. CPU time in predictions, phrasing `sleep` as "no CPU," confusing syscalls/mode traps with task context switches and guest vs. host kernel (Q7), and initially giving only 1 cause and citing `%CPU` to distinguish contention from I/O (Q8).
+- **Not yet done in this file:** Section 1's 7 OSTEP Chapter 6 reading questions (`lines 54–64`) and the optional `strace` sleep trace.
