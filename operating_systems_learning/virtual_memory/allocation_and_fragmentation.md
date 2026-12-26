@@ -29,23 +29,36 @@ let moved = bytes;
 drop(moved);
 ```
 
+- `with_capacity(4096)`: `len = 0`, `cap = 4096`, owned by `bytes` (small `(ptr, len, cap)` header on the stack; 4,096-byte buffer allocated on the heap).
+- `resize(4096, 7)`: `len = 4096`, `cap = 4096`, owned by `bytes` (fills all 4,096 bytes with `7`).
+- `clear()`: `len = 0`, `cap = 4096`, owned by `bytes` (removes elements, keeps the 4,096-byte heap buffer allocated).
+- `let moved = bytes`: `len = 0`, `cap = 4096`, owned by `moved` (moves stack header; `bytes` is invalidated; heap buffer does not copy).
+- `drop(moved)`: destroys `moved` and releases the 4,096-byte heap buffer back to the allocator.
+
 ### Seven reading questions
 
 Close the PDF and answer in your own words.
 
 1. In C, a local variable holds the result of malloc(64). What happens to the variable and the allocated block when the function returns? How could the caller retain access?
+   - **Answer:** The local pointer variable lives on the stack and disappears when the function returns, while the 64-byte block remains allocated on the heap (causing a leak if no other pointer references it). The caller can retain access if the function returns the pointer (or stores it via an out-parameter / heap structure).
 2. What does malloc receive, and what does it return on success and failure? Why can reading the newly allocated bytes as initialized integers be a bug?
+   - **Answer:** `malloc` takes the requested size in bytes (`size_t`) and returns a `void *` to the allocated block on success or `NULL` on failure. `malloc` does not zero-initialize the memory — the bytes may contain leftover data from earlier allocations, so reading them as initialized integers yields garbage / undefined behavior (unlike `calloc`).
 3. If free receives only a pointer, how might the allocator recover the block’s size? Sketch one possible layout.
+   - **Answer:** The allocator stores metadata (such as `size` and a magic/status field) in a small header immediately before the returned pointer: `[ header (size, magic) | payload ... ]`, where `ptr` points to `payload`. On `free(ptr)`, the allocator steps back by `sizeof(header)` to read the size (or looks `ptr` up in an external table like `live` in `arena_lab`).
 4. Two C pointers refer to the same allocation. One is passed to free. What goes wrong if the other is dereferenced or freed?
+   - **Answer:** Dereferencing the second pointer is a **use-after-free** (dangling pointer) that can read/corrupt memory now belonging to a new allocation or crash. Freeing it again is a **double free**, which can corrupt allocator metadata/free lists, free another caller's reused block, or crash.
 5. In the Rust example, which operation removes the elements, which transfers ownership, and which releases the buffer to the allocator?
+   - **Answer:** `bytes.clear()` removes the elements (keeping capacity); `let moved = bytes;` transfers ownership; `drop(moved);` releases the heap buffer back to the allocator.
 6. Why might a second allocation succeed without a system call? Connect this to the distinction between user mode and kernel mode from Chapter 6.
+   - **Answer:** The allocator runs in **user mode** and manages heap memory it previously obtained from the OS (`brk`/`mmap`). If its user-space free list already has a large enough range, `malloc` carves it out purely in user mode without trapping into **kernel mode** via a system call.
 7. A service drops a large collection and its RSS barely moves. Give two explanations and one measurement that could help distinguish them.
+   - **Answer:** (1) The objects were freed, but the user-space allocator retained the pages for reuse (or a pinned live allocation blocked shrinking the heap). (2) References are still held somewhere in the application (a leak / still-live data). To distinguish them, measure `VmRSS` / `RssAnon` across repeated load cycles: plateauing at the same peak indicates allocator reuse, while climbing every cycle indicates a growing live heap / leak.
 
 **Checkpoint:** Draw the three layers below. Label the layer that knows which objects are live, which ranges are reusable, and which pages reside in RAM.
 
 ```text
-Application  →  allocator  →  operating system
-             ←             ←
+Application        →  allocator          →  operating system
+(live objects)     ←  (reusable ranges)  ←  (pages resident in RAM)
 ```
 
 ## 2. Read Chapter 17 — Free-Space Management
@@ -190,10 +203,10 @@ grep -E '^(VmSize|VmRSS|RssAnon):' "/proc/$PID/status"
 
 | Stage | Live payload MiB | VmSize KiB | VmRSS KiB | RssAnon KiB |
 | --- | ---: | ---: | ---: | ---: |
-| Before | 0 | | | |
-| Touched | 64 | | | |
-| Cleared | 0 | | | |
-| Refilled | 64 | | | |
+| Before | 0 | (not captured) | (not captured) | (not captured) |
+| Touched | 64 | 68,460 | 67,392 | 65,828 |
+| Cleared | 0 | 37,740 | 36,672 | 35,108 |
+| Refilled | 64 | 68,460 | 67,392 | 65,828 |
 
 An allocator can retain freed storage for reuse or return pages to the OS. Either outcome is valid. RSS includes other resident memory in the process. Record the observed direction and explain what the measurement alone leaves uncertain.
 
@@ -209,19 +222,24 @@ An allocator can retain freed storage for reuse or return pages to the OS. Eithe
 
 ### Takeaways — after running the lab
 
-- **External fragmentation & coalescing (from the `arena_lab` trace):** Total free bytes alone cannot predict whether an allocation succeeds — after freeing A and C, 32 bytes are free across `[0, 16)` and `[32, 48)` (largest hole = 16), so a 24-byte request fails. Freeing B bridges the gap via two-sided coalescing into `[0, 48)`, letting the same 24-byte request succeed at offset 0.
-- **Placement policy tradeoff (first fit vs. best fit):** From holes `[0, 24)` and `[32, 48)` under requests of `12` then `20`, first fit splits `[0, 24)` into `[12, 24)` and fails on `20`, while best fit uses `[32, 48)` and preserves `[0, 24)` so `20` fits. Earlier placement choices govern future fragmentation, and one trace only shows a single tradeoff — comparing policies broadly requires multiple request patterns.
-- **What surprised me / what I got wrong:**
-- **The mechanism that explains it:**
-- **What I would check in a production service:**
+- **Three separate layers of memory (`Application ↔ Allocator ↔ OS`):** Freeing memory in Rust (`buffers.clear()`) immediately drops all 1,024 inner `Vec<u8>`s so live application payload is **0 MiB**, handing the blocks back to glibc's allocator — not automatically to Linux. The OS cannot see object lifetimes; `/proc/$PID/status` only reports mapped physical pages (`VmRSS`).
+- **External fragmentation & two-sided coalescing (`arena_lab`):** Total free bytes alone cannot predict whether an allocation succeeds — after freeing A and C, 32 bytes are free across `[0, 16)` and `[32, 48)` (`largest = 16`), so a 24-byte request returns `None` without changing state. Freeing B bridges the gap via two-sided coalescing into `[0, 48)`, letting the same 24-byte request succeed at `Some(0)`. Unlike a binary buddy allocator (which rounds sizes to powers of two and only merges same-size buddies), an address-ordered free list handles exact sizes and arbitrary adjacent merges (e.g., 48 bytes).
+- **Heap pinning in real `malloc` (`rss_probe`):** After `buffers.clear()` (0 MiB live in Rust), `VmRSS` only dropped by 30,720 KiB (from 67,392 KiB to 36,672 KiB), leaving ~34 MiB of `RssAnon` resident. Because the outer `Vec` grew to capacity 1,024 halfway through `fill()` (~32 MiB into the heap) and stayed alive across `clear()`, glibc could only trim the top ~30 MiB of the heap above it and kept the lower ~34 MiB as reusable free space.
+- **Placement policy tradeoff (first fit vs. best fit):** From holes `[0, 24)` and `[32, 48)` under requests of `12` then `20`, first fit splits `[0, 24)` into `[12, 24)` and fails on `20`, while best fit uses `[32, 48)` and preserves `[0, 24)` so `20` fits. Earlier placement choices govern future fragmentation, and comparing policies broadly requires multiple request patterns.
+- **What to check in a production service:** A single high-RSS snapshot after traffic drops cannot distinguish allocator reuse from a memory leak. Watch RSS across repeated load cycles: plateauing at the exact same peak (`67,392 → 36,672 → 67,392 KiB`) proves allocator reuse, whereas a peak that climbs every cycle indicates a growing live heap / leak.
 
 ### Completion note
 
-- Date and environment:
-- Reading questions answered:
-- Tests passed and any unresolved cases:
-- Evidence for the failed request and successful retry:
-- Optional RSS observations:
+- **Date and environment:** 2026-12-24 · macOS host (arena simulator) + Lima Ubuntu `aarch64` Linux guest (`rss_probe`)
+- **Reading completed:** OSTEP Chapter 14 (Memory API) and Chapter 17 (Free-Space Management)
+- **Tests passed (`cargo test --bin arena_lab`):** 6/6 passed (`exact_fit_exhausts_the_arena`, `split_carves_from_front`, `external_fragmentation_rejects_24_when_32_free`, `coalesce_both_neighbors_and_retry`, `invalid_requests_preserve_state`, `full_recovery_in_different_orders`), with `assert_invariants` verifying `live + free == 64`, sorted/coalesced free list, and exact single ownership of every byte `0..64` after every operation.
+- **Evidence for the failed request and successful retry (`cargo run --bin arena_lab`):**
+  - `Free C` → `free=[[0, 16), [32, 48)] | total=32 | largest=16 | ret=Ok(())`
+  - `Request 24 bytes` → `free=[[0, 16), [32, 48)] | total=32 | largest=16 | ret=None`
+  - `Free B & coalesce` → `free=[[0, 48)] | total=48 | largest=48 | ret=Ok(())`
+  - `Retry 24 bytes as E` → `free=[[24, 48)] | total=24 | largest=24 | ret=Some(0)`
+  - `Free E and D` → `free=[[0, 64)] | total=64 | largest=64 | ret=Ok(())`
+- **Optional Linux RSS observations (`src/bin/rss_probe.rs`, PID 2192):** Touched `VmRSS = 67,392 KiB` (`RssAnon = 65,828 KiB`), Cleared (0 MiB live) dropped only 30 MiB to `VmRSS = 36,672 KiB` (`RssAnon = 35,108 KiB`), and Refilled returned to the exact same `VmRSS = 67,392 KiB` (`RssAnon = 65,828 KiB`) — demonstrating retained heap pages being reused rather than leaked.
 
 **Finish line:** Reproduce the failure and recovery, pass the tests, and explain why object lifetime, allocator reuse and page residency can change independently.
 
